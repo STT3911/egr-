@@ -1611,6 +1611,25 @@ def sync_daily_changes():
         return asyncio.run(_run())
 
 
+@celery_app.task(time_limit=300, soft_time_limit=270)
+def sync_egr_liquidation_decisions(date_from=None, date_to=None):
+    """Load decisions separately from the all-registry daily checkpoint."""
+    from datetime import date
+    from app.services.egr_contract import MINSK
+    from app.services.egr_liquidation_decisions import sync_liquidation_decisions
+
+    yesterday = datetime.now(MINSK).date() - timedelta(days=1)
+    end = date.fromisoformat(date_to) if date_to else yesterday
+    start = date.fromisoformat(date_from) if date_from else end - timedelta(days=6)
+    if end > yesterday:
+        raise ValueError("EGR liquidation import accepts only completed Minsk days")
+
+    with SessionLocal() as db:
+        result = sync_liquidation_decisions(db, start, end)
+    logger.info("EGR liquidation decisions: %s", result)
+    return result
+
+
 @celery_app.task
 def update_reference_tables():
     """

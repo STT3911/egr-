@@ -949,6 +949,21 @@ class CompanyEvent(Base):
     )
 
 
+class EGRLiquidationDecision(Base):
+    """A registrar's decision published in one of the official EGR workbooks."""
+    __tablename__ = "egr_liquidation_decisions"
+    __table_args__ = (
+        CheckConstraint("subject_kind IN ('jur', 'ip')", name="ck_egr_liquidation_decision_kind"),
+    )
+
+    unp = Column(BigInteger, primary_key=True)
+    subject_kind = Column(String(3), primary_key=True)
+    decision_date = Column(Date, primary_key=True)
+    authority_code = Column(Integer, primary_key=True)
+    authority_name = Column(Text, nullable=False)
+    snapshot_date = Column(Date, nullable=False)
+
+
 class EGRIPToJur(Base):
     """Official IP -> legal entity relationship, independently of card presence."""
     __tablename__ = "egr_ip_to_jur"
