@@ -140,8 +140,11 @@ def test_license_cursor_advances_and_wraps(monkeypatch, license_db):
     def fetch(page, size, **kw):
         calls.append(page)
         return {"items": [{"id": page}], "pageCount": 3, "count": 3}
+    detail_stats = {"checked": 0, "saved": 0}
+    refresh_details = Mock(return_value=detail_stats)
     monkeypatch.setattr(licenses, "fetch_license_page", fetch)
     monkeypatch.setattr(licenses, "import_license_rows", lambda db, rows: {"saved": len(rows), "total": len(rows)})
+    monkeypatch.setattr(licenses, "refresh_license_timeline_dates", refresh_details)
     monkeypatch.setattr(licenses.settings, "LICENSE_CHECK_PAGES", 2)
     monkeypatch.setattr(licenses.settings, "LICENSE_PAGE_DELAY_SECONDS", 0)
     first = licenses.check_license_api_changes(license_db, page_size=1)
@@ -149,6 +152,8 @@ def test_license_cursor_advances_and_wraps(monkeypatch, license_db):
     second = licenses.check_license_api_changes(license_db, page_size=1)
     assert calls == [1, 2, 3]
     assert second["next_page"] == 1 and second["cycle_complete"]
+    assert first["timeline_details"] == second["timeline_details"] == detail_stats
+    assert refresh_details.call_count == 2
 
 
 def test_license_failed_page_is_replayed(monkeypatch, license_db):
