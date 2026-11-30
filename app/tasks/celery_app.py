@@ -70,6 +70,11 @@ _beat_schedule = {
         "args": (),
         "options": {"expires": 3600},
     },
+    "sync-egr-liquidation-decisions": {
+        "task": "app.tasks.sync_tasks.sync_egr_liquidation_decisions",
+        "schedule": crontab(hour=4, minute=35),
+        "options": {"expires": 3600},
+    },
     "update-reference-tables": {
         "task": "app.tasks.sync_tasks.update_reference_tables",
         "schedule": crontab(hour=4, minute=0),
@@ -324,6 +329,7 @@ celery_app.conf.update(
         "app.tasks.sync_tasks.resolve_gias_contract_companies": {"queue": "heavy"},
         # ── Heavy queue ────────────────────────────────────────────────
         "app.tasks.sync_tasks.sync_daily_changes":            {"queue": "heavy"},
+        "app.tasks.sync_tasks.sync_egr_liquidation_decisions": {"queue": "heavy"},
         "app.tasks.sync_tasks.auto_fetch_historical_data":    {"queue": "heavy"},
         "app.tasks.sync_tasks.sync_gias_directory_registries": {"queue": "heavy"},
         "app.tasks.sync_tasks.grp_fetch_raw":                 {"queue": "heavy"},

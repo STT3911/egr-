@@ -109,6 +109,23 @@ EVENTS = text("""
                CAST(NULL AS text) AS contract_id, CAST(NULL AS text) AS source_url
         FROM linked
         UNION ALL
+        SELECT 'egr:liquidation:' || d.subject_kind || ':' || CAST(d.decision_date AS text) || ':' ||
+                    CAST(d.authority_code AS text),
+               'egr', d.decision_date, 'day',
+               CASE d.subject_kind WHEN 'jur' THEN 'Решение регистрирующего органа о ликвидации юрлица'
+                    ELSE 'Решение регистрирующего органа о прекращении деятельности ИП' END,
+               ARRAY[d.authority_name], NULL,
+               'https://egr.gov.by/egrmobile/api/documentation/' ||
+                   CASE d.subject_kind WHEN 'jur' THEN 'JurLikvidList.xlsx' ELSE 'IPLikvidList.xlsx' END
+        FROM egr_liquidation_decisions d
+        WHERE d.unp = :unp AND CAST(:source AS text) IN ('all', 'egr')
+          AND NOT EXISTS (
+              SELECT 1 FROM registry_events e
+              WHERE e.event_type_id = CASE d.subject_kind WHEN 'jur' THEN 41113 ELSE 41313 END
+                AND (e.event_date = d.decision_date OR e.document_date = d.decision_date)
+                AND (e.decision_authority_id IS NULL OR e.decision_authority_id = d.authority_code)
+          )
+        UNION ALL
         SELECT 'egr:address:' || CAST(a.id AS text), 'egr', a.valid_from, 'day',
                CASE WHEN previous.full_address IS NOT NULL THEN 'Смена юридического адреса'
                     ELSE 'Начало действия адреса' END,
