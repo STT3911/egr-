@@ -1554,9 +1554,9 @@ def update_last_sync_date(db, new_date):
 
 @celery_app.task(time_limit=3600, soft_time_limit=3540)  # 1 ч
 def sync_daily_changes():
-    """All official ByPeriod feeds, durable progress, immediate card processing."""
+    """All official ByPeriod feeds, durable progress, and partial transition recovery."""
     from app.core.database import engine
-    from app.services.egr_period_sync import PeriodSyncStore, run_period_sync
+    from app.services.egr_period_sync import PeriodSyncStore, run_period_sync, import_transition_snapshot_fallback
     from datetime import timezone
 
     async def _run():
@@ -1574,9 +1574,10 @@ def sync_daily_changes():
                     # A failed invalidation leaves this UNP pending for retry.
                     aggregator.redis.delete(f"company_profile_v2:{unp}")
 
+            target = datetime.now(timezone(timedelta(hours=3))).date() - timedelta(days=1)
+            store = PeriodSyncStore(db)
             result = await run_period_sync(
-                PeriodSyncStore(db), client, refresh,
-                target=datetime.now(timezone(timedelta(hours=3))).date() - timedelta(days=1),
+                store, client, refresh, target=target,
                 bootstrap_days=settings.EGR_PERIOD_BOOTSTRAP_DAYS,
                 overlap_days=settings.EGR_PERIOD_OVERLAP_DAYS,
                 max_companies=settings.EGR_PERIOD_BATCH_SIZE,
@@ -1584,6 +1585,10 @@ def sync_daily_changes():
                 delay=settings.EGR_PERIOD_REQUEST_DELAY,
                 row_limit=settings.EGR_PERIOD_ROW_LIMIT,
             )
+            if result.get("status") == "source_unavailable" and result.get("error_type") == "HTTP 404":
+                result["transition_snapshot"] = await import_transition_snapshot_fallback(
+                    store, client, target=target, failed_source=result["source"],
+                )
             logger.info("EGR ByPeriod sync result: %s", result)
             return result
         finally:

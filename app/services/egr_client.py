@@ -212,6 +212,10 @@ class EGRClient(BaseClient):
         validate_period_rows(source, rows)
         return rows
 
+    async def get_all_ip_to_jur(self) -> List[Dict]:
+        """Read the official transition snapshot for partial outage recovery."""
+        return await self._request_strict("getAllIPtoJur", read_timeout=45.0)
+
     async def get_full_company_history_strict(self, unp: int, *, delay: float = 0.5) -> Dict[str, Any]:
         """Fetch a complete snapshot; never replace a failed history request with []."""
         base_response = await self._request_strict(f"getBaseInfoByRegNum/{unp}")
