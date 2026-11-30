@@ -36,6 +36,19 @@ PERIOD_SOURCES = {
 }
 
 
+class PeriodFeedNotFound(httpx.HTTPStatusError):
+    """A period feed returned HTTP 404. A missing company record is separate."""
+
+
+async def _read_period_rows(client, source, day):
+    try:
+        return await client.get_period_rows(source, day.strftime("%d.%m.%Y"))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        raise PeriodFeedNotFound(str(exc), request=exc.request, response=exc.response) from exc
+
+
 def validate_period_rows(source, rows):
     if not isinstance(rows, list):
         raise ValueError(f"{source}: expected a JSON array")
@@ -69,7 +82,7 @@ async def collect_day(client, day, *, delay=0.5, row_limit=2500, partial=None, s
                 raise ValueError(f"{source} {day}: possible truncation ({counts[source]} rows)")
             continue
         await asyncio.sleep(delay)
-        rows = await client.get_period_rows(source, day.strftime("%d.%m.%Y"))
+        rows = await _read_period_rows(client, source, day)
         validate_period_rows(source, rows)
         # The old importer observed truncation near 2500; Swagger offers no
         # pagination. Fail conservatively, rather than silently dropping rows.
@@ -105,8 +118,10 @@ class PeriodSyncStore:
             raise ValueError("Unsupported EGR period checkpoint version")
         return state
 
-    def save(self, state, *, unp=None, events=(), day=None, completed_day=None, transitions=()):
+    def save(self, state, *, unp=None, events=(), day=None, completed_day=None,
+             transitions=(), insert_only_transitions=False):
         try:
+            saved_transitions = 0
             if transitions:
                 from sqlalchemy import func
                 from sqlalchemy.dialects.postgresql import insert
@@ -117,10 +132,14 @@ class PeriodSyncStore:
                     values = dict(ip_unp=int(item["ipngrn"]), jur_unp=int(item["ulngrn"]),
                                   registration_date=egr_date(item.get("dreg")), raw=item)
                     stmt = insert(EGRIPToJur).values(**values)
-                    self.db.execute(stmt.on_conflict_do_update(
-                        index_elements=[EGRIPToJur.ip_unp, EGRIPToJur.jur_unp],
-                        set_={**values, "last_seen_at": func.now()},
-                    ))
+                    indexes = [EGRIPToJur.ip_unp, EGRIPToJur.jur_unp]
+                    if insert_only_transitions:
+                        stmt = stmt.on_conflict_do_nothing(index_elements=indexes)
+                    else:
+                        stmt = stmt.on_conflict_do_update(
+                            index_elements=indexes, set_={**values, "last_seen_at": func.now()},
+                        )
+                    saved_transitions += self.db.execute(stmt).rowcount
             if unp is not None and events:
                 emit_egr_source_events(self.db, unp, events, fallback_date=day)
             row = self.db.query(SystemState).filter(SystemState.key == self.state_key).first()
@@ -138,9 +157,69 @@ class PeriodSyncStore:
                 elif date.fromisoformat(legacy.value) < completed_day:
                     legacy.value = completed_day.isoformat()
             self.db.commit()
+            return saved_transitions
         except Exception:
             self.db.rollback()
             raise
+
+
+async def import_transition_snapshot_fallback(store, client, *, target, failed_source, clock=None):
+    """Import verified pairs during a period outage without acknowledging any day."""
+    clock = clock or time.time
+    state = store.load()
+    if not state or not state.get("next_day"):
+        return {"status": "no_pending_day"}
+    start = date.fromisoformat(state["next_day"])
+    if start > target:
+        return {"status": "no_pending_day"}
+    if (state.get("transition_snapshot") or {}).get("next_check_at", 0) > clock():
+        return {"status": "cooldown"}
+
+    source = TRANSITION_SOURCE
+    rows_to_import = []
+    try:
+        if failed_source != TRANSITION_SOURCE:
+            try:
+                await _read_period_rows(client, TRANSITION_SOURCE, start)
+            except PeriodFeedNotFound:
+                pass
+            else:
+                return {"status": "period_available"}
+        source = "getAllIPtoJur"
+        rows = await client.get_all_ip_to_jur()
+        validate_period_rows(TRANSITION_SOURCE, rows)
+        if not rows:
+            raise ValueError("Empty EGR transition snapshot")
+        by_pair = {}
+        ambiguous = set()
+        incomplete = 0
+        for row in rows:
+            day = egr_date(row.get("dreg"))
+            if day is None:
+                raise ValueError("Missing registration date in EGR transition snapshot")
+            if invalid_identifiers(row):
+                incomplete += start <= day <= target
+                continue
+            pair = tuple(int(row[field]) for field in IDENTIFIERS)
+            if by_pair.setdefault(pair, (day, row))[1] != row:
+                ambiguous.add(pair)
+        rows_to_import = [
+            row for pair, (day, row) in by_pair.items()
+            if start <= day <= target and pair not in ambiguous
+        ]
+        result = {"status": "partial", "source": source, "date_from": start.isoformat(), "date_to": target.isoformat(),
+                  "snapshot_rows": len(rows), "confirmed": len(rows_to_import),
+                  "incomplete_in_window": incomplete, "ambiguous_pairs_in_snapshot": len(ambiguous)}
+    except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+        result = {"status": "unavailable", "source": source, "error_type": type(exc).__name__}
+        logger.warning("Cannot read EGR transition fallback from %s: %s", source, exc)
+
+    state["transition_snapshot"] = {
+        "next_check_at": clock() + (86400 if result["status"] == "partial" else 3600),
+        **result,
+    }
+    inserted = store.save(state, transitions=rows_to_import, insert_only_transitions=True)
+    return {**result, "inserted": inserted}
 
 
 async def run_period_sync(store, client, refresh, *, target, bootstrap_days=30,
@@ -165,7 +244,7 @@ async def run_period_sync(store, client, refresh, *, target, bootstrap_days=30,
     except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
             httpx.HTTPStatusError) as exc:
         # Schema errors, auth errors, DB errors and invalid snapshots stay loud.
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 429 and not 500 <= exc.response.status_code < 600:
+        if not (isinstance(exc, PeriodFeedNotFound) or transient_source_error(exc)):
             raise
         state = store.load()
         if state is None:
@@ -185,14 +264,15 @@ async def run_period_sync(store, client, refresh, *, target, bootstrap_days=30,
         collection = state.get("collecting")
         source = (next((key for key in PERIOD_SOURCES if key not in collection["counts"]), "company_history")
                   if collection else "company_history")
+        error_type = "HTTP 404" if isinstance(exc, PeriodFeedNotFound) else type(exc).__name__
         state["source_retry"] = {"failures": failures, "next_retry_at": clock() + seconds,
                                  "day": state.get("next_day"), "source": source,
-                                 "error_type": type(exc).__name__}
+                                 "error_type": error_type}
         store.save(state)
         logger.warning("EGR temporary outage: day=%s source=%s type=%s; retry in %ss",
-                       state.get("next_day"), source, type(exc).__name__, seconds)
+                       state.get("next_day"), source, error_type, seconds)
         return {"status": "source_unavailable", "source": source, "day": state.get("next_day"),
-                "error_type": type(exc).__name__, "retry_after_seconds": seconds,
+                "error_type": error_type, "retry_after_seconds": seconds,
                 "notify_source_failure": not bool(retry)}
     before = state
     state = store.load()
@@ -298,21 +378,20 @@ async def _run_period_sync_once(store, client, refresh, *, target, bootstrap_day
                 await asyncio.sleep(delay)
                 retry_attempts += 1
                 try:
-                    rows = await client.get_period_rows(
-                        TRANSITION_SOURCE, date.fromisoformat(day_text).strftime("%d.%m.%Y"),
-                    )
+                    rows = await _read_period_rows(client, TRANSITION_SOURCE, date.fromisoformat(day_text))
                     validate_period_rows(TRANSITION_SOURCE, rows)
                     if row_limit and len(rows) >= row_limit:
                         raise ValueError("EGR transition retry: possible truncation")
                     fetched[day_text] = rows
                     quarantine_rows(state, day_text, rows, clock())
                 except Exception as exc:
-                    if not transient_source_error(exc):
+                    if not (isinstance(exc, PeriodFeedNotFound) or transient_source_error(exc)):
                         raise
                     fetched[day_text] = exc
             rows = fetched[day_text]
             if isinstance(rows, Exception):
-                defer_conflict(item, clock(), error=type(rows).__name__)
+                error_type = "HTTP 404" if isinstance(rows, PeriodFeedNotFound) else type(rows).__name__
+                defer_conflict(item, clock(), error=error_type)
                 store.save(state)
                 continue
             candidate = resolution_candidate(item, rows)

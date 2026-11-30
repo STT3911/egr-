@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 
 from app.database.models import SystemState
 from app.services.egr_client import EGRClient
-from app.services.egr_period_sync import PeriodSyncStore, run_period_sync, validate_period_rows
+from app.services.egr_period_sync import (
+    PeriodSyncStore, import_transition_snapshot_fallback, run_period_sync, validate_period_rows,
+)
 from app.services.egr_transition_reconciliation import SOURCE, resolution_candidate
 
 DAY = date(2026, 10, 13)
@@ -304,6 +306,89 @@ def test_reconciliation_company_timeout_does_not_freeze_new_day(store):
     item = next(iter(store.load()["transition_conflicts"].values()))
     assert item["last_error"] == "ReadTimeout" and "candidate" not in item
     assert links(store) == [] and "source_retry" not in store.load()
+
+
+def test_old_transition_404_is_deferred_and_daily_feeds_continue(store):
+    run(store, client_for([RAW]), bootstrap_days=2)
+    request = httpx.Request("GET", f"https://egr.gov.by/api/v2/egr/{SOURCE}/13.10.2026/13.10.2026")
+    error = httpx.HTTPStatusError("period unavailable", request=request, response=httpx.Response(404))
+
+    async def fetch(source, day):
+        if source == SOURCE and day == "13.10.2026":
+            raise error
+        return []
+
+    client = Mock(get_period_rows=AsyncMock(side_effect=fetch))
+    result = run(store, client, now=4600, target=DAY + timedelta(days=1))
+    assert result["status"] == "blocked"
+    state = store.load()
+    item = next(iter(state["transition_conflicts"].values()))
+    assert item["raw"] == RAW and item["last_error"] == "HTTP 404"
+    assert item["next_retry_at"] > 4600
+    assert state["scanned_through"] == "2026-10-14"
+    assert state["last_completed_day"] == "2026-10-12"
+    assert "source_retry" not in state and links(store) == []
+
+
+def test_snapshot_inserts_verified_pairs_without_advancing_or_overwriting(store):
+    run(store, client_for([RAW]), bootstrap_days=2)
+    before = store.load()
+    before.update(next_day="2026-10-14", target="2026-10-14")
+    outside = {**FULL, "dreg": "15.10.2026", "ipngrn": IP + 3}
+    day = "2026-10-13T21:00:00Z"
+    known = {**FULL, "dreg": "12.10.2026"}
+    verified = {**FULL, "dreg": day, "ipngrn": IP + 1}
+    ambiguous = {**FULL, "dreg": day, "ipngrn": IP + 2}
+    incomplete = {**RAW, "dreg": day}
+    store.save(before, transitions=[known])
+    request = httpx.Request("GET", f"https://egr.gov.by/api/v2/egr/{SOURCE}/14.10.2026/14.10.2026")
+    error = httpx.HTTPStatusError("period unavailable", request=request, response=httpx.Response(404))
+    client = Mock(
+        get_period_rows=AsyncMock(side_effect=error),
+        get_all_ip_to_jur=AsyncMock(return_value=[
+            {**FULL, "dreg": day}, verified, verified, incomplete, ambiguous,
+            {**ambiguous, "vnaim": "Other version"},
+            outside,
+        ]),
+    )
+    kwargs = dict(target=DAY + timedelta(days=1), failed_source="getBaseInfoByPeriod")
+    result = asyncio.run(import_transition_snapshot_fallback(store, client, clock=lambda: 5000, **kwargs))
+    assert result["status"] == "partial"
+    assert result["confirmed"] == 2 and result["inserted"] == 1
+    assert result["incomplete_in_window"] == 1 and result["ambiguous_pairs_in_snapshot"] == 1
+    assert links(store) == [(IP, JUR), (IP + 1, JUR)]
+    assert store.db.execute(text(
+        "SELECT registration_date FROM egr_ip_to_jur WHERE ip_unp = :ip"
+    ), {"ip": IP}).scalar() == "2026-10-12"
+    assert all(store.load()[key] == value for key, value in before.items())
+    assert store.db.get(SystemState, "egr_last_sync_date").value == "2026-10-12"
+    assert asyncio.run(import_transition_snapshot_fallback(
+        store, client, clock=lambda: 5001, **kwargs
+    ))["status"] == "cooldown"
+    client.get_all_ip_to_jur.assert_awaited_once()
+
+
+@pytest.mark.parametrize("bad_snapshot", [[], {"items": []}, [{**FULL, "dreg": "invalid"}]])
+def test_snapshot_rejects_empty_or_invalid_response(store, bad_snapshot):
+    state = {"version": 2, "next_day": DAY.isoformat(), "last_completed_day": "2026-10-12"}
+    store.save(state)
+    client = Mock(get_all_ip_to_jur=AsyncMock(return_value=bad_snapshot))
+    result = asyncio.run(import_transition_snapshot_fallback(
+        store, client, target=DAY, failed_source=SOURCE, clock=lambda: 1000,
+    ))
+    assert result["status"] == "unavailable" and result["inserted"] == 0
+    assert links(store) == []
+    assert store.load()["last_completed_day"] == "2026-10-12"
+
+
+def test_snapshot_not_requested_when_transition_period_is_available(store):
+    store.save({"version": 2, "next_day": DAY.isoformat()})
+    client = client_for([])
+    result = asyncio.run(import_transition_snapshot_fallback(
+        store, client, target=DAY, failed_source="getBaseInfoByPeriod", clock=lambda: 1000,
+    ))
+    assert result["status"] == "period_available"
+    assert client.get_all_ip_to_jur.call_count == 0 and links(store) == []
 
 
 def test_success_result_is_not_reported_when_alert_success_setting_enabled(monkeypatch):

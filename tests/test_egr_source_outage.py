@@ -119,7 +119,7 @@ def test_exhausted_budget_without_source_work_does_not_clear_outage(store, monke
     assert client.get_period_rows.await_count == 1
 
 
-@pytest.mark.parametrize('status', [429, 500, 502, 503, 504])
+@pytest.mark.parametrize('status', [404, 429, 500, 502, 503, 504])
 def test_transient_http_outage_obeys_retry_after(store, status):
     request = httpx.Request('GET', 'https://egr.gov.by/api/v2/egr/getEventByPeriod/07.10.2026/07.10.2026')
     response = httpx.Response(status, request=request, headers={'Retry-After': '9000'})
@@ -127,6 +127,9 @@ def test_transient_http_outage_obeys_retry_after(store, status):
     client = Mock(get_period_rows=AsyncMock(side_effect=error))
     result = execute(store, client, AsyncMock(), 1000)
     assert result['status'] == 'source_unavailable' and result['retry_after_seconds'] == 9000
+    assert result['error_type'] == ('HTTP 404' if status == 404 else 'HTTPStatusError')
+    assert store.load()['collecting']['counts'] == {}
+    assert store.db.get(SystemState, 'egr_last_sync_date') is None
     assert execute(store, client, AsyncMock(), 9000)['status'] == 'cooldown'
     assert client.get_period_rows.await_count == 1
 
@@ -149,6 +152,17 @@ def test_company_timeout_retries_same_unp_without_refetching_feeds(store):
     assert execute(store, client, refresh, 4600)['status'] == 'complete'
     refresh.assert_awaited_once_with(193879557)
     assert client.get_period_rows.await_count == len(PERIOD_SOURCES)
+
+
+def test_company_404_is_not_classified_as_period_feed_outage(store):
+    client = Mock(get_period_rows=AsyncMock(side_effect=lambda source, day:
+        [{'ngrn': 193879557}] if source == 'getBaseInfoByPeriod' else []))
+    request = httpx.Request('GET', 'https://egr.gov.by/api/v2/egr/getBaseInfoByRegNum/193879557')
+    error = httpx.HTTPStatusError('missing card', request=request, response=httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError):
+        execute(store, client, AsyncMock(side_effect=error), 1000)
+    assert 'source_retry' not in store.load()
+    assert store.load()['pending']['next_index'] == 0
 
 
 @pytest.mark.parametrize('notify', [True, False])
