@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional, Tuple, List
 
 from dateutil.parser import parse as dt_parse
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.database.models import GrpTaxpayerData, GrpRawData
@@ -202,28 +202,29 @@ class GrpCRUD:
 
     def reconcile_preserved_rows(self, limit: int = 1000) -> int:
         """Mark error-only raw rows as handled if parsed data already exists."""
+        # Match the partial index and preserve the previous JSON truthiness check.
+        empty_payload = text(
+            "(grp_raw_data.raw_json IS NULL OR "
+            "grp_raw_data.raw_json IN ('null'::jsonb, '{}', '[]', '\"\"', 'false', '0'))"
+        )
         rows = (
             self.db.query(GrpRawData)
             .join(GrpTaxpayerData, GrpTaxpayerData.unp == GrpRawData.unp)
-            .filter(GrpRawData.parsed == False)
-            .order_by(GrpRawData.updated_at.asc())
+            .filter(GrpRawData.parsed.is_(False), empty_payload)
+            .order_by(GrpRawData.updated_at.asc(), GrpRawData.unp.asc())
             .limit(limit)
+            .with_for_update(of=GrpRawData, skip_locked=True)
             .all()
         )
 
-        reconciled = 0
-        now = datetime.now()
-        for row in rows:
-            if row.raw_json:
-                continue
-            row.parsed = True
-            row.parsed_at = now
-            reconciled += 1
-
-        if reconciled:
+        if rows:
+            now = datetime.now()
+            for row in rows:
+                row.parsed = True
+                row.parsed_at = now
             self.db.commit()
 
-        return reconciled
+        return len(rows)
     
     def get_by_unp(self, unp: int) -> Optional[GrpTaxpayerData]:
         """Получить распарсенные данные по УНП."""
