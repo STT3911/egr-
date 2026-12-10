@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional, Tuple, List
 
 from dateutil.parser import parse as dt_parse
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.database.models import GrpTaxpayerData, GrpRawData
@@ -207,12 +207,22 @@ class GrpCRUD:
             "(grp_raw_data.raw_json IS NULL OR "
             "grp_raw_data.raw_json IN ('null'::jsonb, '{}', '[]', '\"\"', 'false', '0'))"
         )
-        rows = (
-            self.db.query(GrpRawData)
-            .join(GrpTaxpayerData, GrpTaxpayerData.unp == GrpRawData.unp)
-            .filter(GrpRawData.parsed.is_(False), empty_payload)
+        saved_data = select(GrpTaxpayerData.unp).where(
+            GrpTaxpayerData.unp == GrpRawData.unp
+        ).exists()
+        # Select keys from indexes before reading and locking full rows.
+        candidates = (
+            select(GrpRawData.unp)
+            .where(GrpRawData.parsed.is_(False), empty_payload, saved_data)
             .order_by(GrpRawData.updated_at.asc(), GrpRawData.unp.asc())
             .limit(limit)
+            .cte("preserved_grp_candidates")
+            .prefix_with("MATERIALIZED")
+        )
+        rows = (
+            self.db.query(GrpRawData)
+            .join(candidates, candidates.c.unp == GrpRawData.unp)
+            .filter(GrpRawData.parsed.is_(False), empty_payload)
             .with_for_update(of=GrpRawData, skip_locked=True)
             .all()
         )
