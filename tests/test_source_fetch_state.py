@@ -53,6 +53,16 @@ def test_fresh_records_are_not_refetched(db):
     assert 1 not in select_due_unps(db, "grp", 20, 30, NOW)
 
 
+def test_filling_batch_does_not_repeat_exhausted_queries(db, monkeypatch):
+    for unp in range(1, 21):
+        record_attempt(db, "grp", unp, "error", refresh_days=30, now=NOW - timedelta(days=1))
+    db.commit()
+    execute = Mock(wraps=db.execute)
+    monkeypatch.setattr(db, "execute", execute)
+    assert select_due_unps(db, "grp", 6, 30, NOW) == [1, 2, 3, 4, 5, 6]
+    assert execute.call_count == 4  # Retry, stale, unseen, and the rest of retry.
+
+
 def test_short_error_cooldown_and_long_empty_cooldown(db):
     record_attempt(db, "place_locations", 1, "error", refresh_days=90, error_minutes=60, now=NOW)
     record_attempt(db, "place_locations", 2, "empty", refresh_days=90, empty_days=7, now=NOW)

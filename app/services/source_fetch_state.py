@@ -38,12 +38,18 @@ def select_due_unps(db, source: str, limit: int, refresh_days: int, now=None) ->
     retry = base.where(attempt.next_check_at <= now, eligible).order_by(attempt.next_check_at, Company.unp)
     result: list[int] = []
     quota = max(1, limit // 3)
+    remaining_queries = []
     for query in (retry, stale, unseen):
         if len(result) >= limit:
             break
-        result.extend(int(u) for u in db.execute(query.limit(min(quota, limit - len(result)))).scalars())
+        batch_limit = min(quota, limit - len(result))
+        batch = [int(unp) for unp in db.execute(query.limit(batch_limit)).scalars()]
+        result.extend(batch)
+        if len(batch) == batch_limit:
+            remaining_queries.append(query)
     # Fill unused quotas, but only within the original request budget.
-    for query in (unseen, stale, retry):
+    # A query that returned fewer rows than requested has no quota left to fill.
+    for query in reversed(remaining_queries):
         if len(result) >= limit:
             break
         result.extend(int(u) for u in db.execute(
