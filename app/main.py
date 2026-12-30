@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy import text
-from app.api.v1.endpoints import admin, companies, references, grp, gias, auth, subscriptions, stable, bitrix
+from app.api.v1.endpoints import admin, companies, company_contracts, references, grp, gias, auth, subscriptions, stable, bitrix
 from app.core.config import settings
 from app.core.database import engine
 from app.core.logger import logger
@@ -101,6 +101,7 @@ async def rate_limit_middleware(request: Request, call_next):
 
 # Include routers
 app.include_router(companies.router, prefix="/api/v1/companies", tags=["Companies"])
+app.include_router(company_contracts.router, prefix="/api/v1/companies", tags=["Companies"])
 app.include_router(references.router, prefix="/api/v1/references", tags=["References"])
 app.include_router(grp.router, prefix="/api/v1/grp", tags=["GRP"])
 app.include_router(gias.router, prefix="/api/v1/gias", tags=["GIAS"])
