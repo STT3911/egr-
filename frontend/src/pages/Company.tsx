@@ -8,7 +8,7 @@ import { CompanyDossierOverview } from "@/components/CompanyDossierOverview";
 import { CompanyDossierSectionNav } from "@/components/CompanyDossierSectionNav";
 import { CompanyEventPreview } from "@/components/CompanyEventTimeline";
 import { BankrotDataView } from "@/components/bankrot/BankrotDataView";
-import { GiasContractsSection } from "@/components/gias/GiasContractsSection";
+import { CompanyContracts, useCompanyContracts } from "@/components/gias/CompanyContracts";
 import { GiasBankAccountsSection } from "@/components/gias/GiasBankAccountsSection";
 import { getBankrotPayloadCount } from "@/lib/bankrotData";
 import { getCompanyAgeYears } from "@/lib/companyAge";
@@ -169,6 +169,7 @@ const CompanySkeleton = () => (
 const Company = () => {
   const { unp } = useParams();
   const [profile, setProfile] = useState<CompanyProfile | null>(null);
+  const contracts = useCompanyContracts(profile?.unp, true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [grpData, setGrpData] = useState<GrpTaxpayerData | null>(null);
@@ -744,7 +745,7 @@ const Company = () => {
               <CompanyDossierSectionNav profile={profile} />
             </SectionCard>
             <SectionCard>
-              <CompanyDossierOverview profile={profile} risk={risk} taxDebt={taxDebtData} />
+              <CompanyDossierOverview giasTotal={contracts.data?.total} profile={profile} risk={risk} taxDebt={taxDebtData} />
             </SectionCard>
             <SectionCard>
               <CompanyEventPreview unp={String(profile.unp)} />
@@ -2229,14 +2230,10 @@ const Company = () => {
             </SectionCard>
           )}
 
-          {profile.gias_contracts && (
-            <SectionCard>
-              <GiasContractsSection
-                contracts={profile.gias_contracts}
-                companyUnp={profile.unp}
-              />
-            </SectionCard>
-          )}
+          <SectionCard>
+            <CompanyContracts key={profile.unp} companyUnp={profile.unp}
+              initial={contracts} preview={profile.gias_contracts ?? []} />
+          </SectionCard>
           </motion.div>
         )}
       </motion.div>

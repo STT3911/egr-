@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { AlertTriangle, BadgeCheck, Building2, CalendarDays, CheckCircle2, FileCheck2, Landmark, Mail, ShieldCheck, Store, Users } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +18,7 @@ const sourceLabels: Record<string, string> = {
 };
 
 type Props = {
+  giasTotal?: number;
   profile: CompanyProfile;
   risk: CompanyRisk | null;
   taxDebt: CompanyTaxDebtResponse | null;
@@ -32,7 +34,7 @@ function Metric({ icon: Icon, label, value, tone = "neutral" }: { icon: typeof B
   );
 }
 
-export function CompanyDossierOverview({ profile, risk, taxDebt }: Props) {
+export function CompanyDossierOverview({ profile, risk, taxDebt, giasTotal }: Props) {
   const currentDebt = taxDebt?.current_count ?? 0;
   const taxHistory = taxDebt?.count ?? 0;
   const activeLicenses = profile.license_records?.filter(item => item.activity_is_active).length ?? 0;
@@ -44,7 +46,7 @@ export function CompanyDossierOverview({ profile, risk, taxDebt }: Props) {
     ["ЕГР", Boolean(profile.current_status_name || profile.addresses?.length), "egr"],
     ["ГРП", Boolean(profile.current_status_name), "grp"],
     ["Контакты", contactsCount > 0, "egr"],
-    ["ГИАС", Boolean(profile.gias_accreditation || profile.gias_contracts?.length), "gias"],
+    ["ГИАС", Boolean(profile.gias_accreditation || (giasTotal ?? profile.gias_contracts?.length)), "gias"],
     ["МАРТ", (profile.trade_registry_records?.length ?? 0) > 0, "mart"],
     ["Лицензии", (profile.license_records?.length ?? 0) > 0, "licenses"],
     ["Проверки", (profile.inspection_plan_records?.length ?? 0) > 0, "inspections"],
@@ -106,7 +108,14 @@ export function CompanyDossierOverview({ profile, risk, taxDebt }: Props) {
 
         <div className="grid gap-3 sm:grid-cols-3">
           <div className="rounded-xl border border-border/60 bg-card/50 p-3"><div className="flex items-center gap-2 text-xs text-muted-foreground"><Users className="h-3.5 w-3.5" /> Руководители</div><div className="mt-2 text-xl font-semibold">{profile.leadership_observations?.length ?? 0}</div></div>
-          <div className="rounded-xl border border-border/60 bg-card/50 p-3"><div className="flex items-center gap-2 text-xs text-muted-foreground"><Landmark className="h-3.5 w-3.5" /> ГИАС-контракты</div><div className="mt-2 text-xl font-semibold">{profile.gias_contracts?.length ?? 0}</div></div>
+          {giasTotal !== undefined ? (
+            <Link to="#gias-contracts" className="rounded-xl border border-border/60 bg-card/50 p-3 hover:border-primary/60">
+              <div className="flex items-center gap-2 text-xs font-medium text-primary"><Landmark className="h-3.5 w-3.5" /> Договоры ГИАС</div>
+              <div className="mt-2 text-xl font-semibold tabular-nums">{giasTotal.toLocaleString("ru-BY")}</div>
+            </Link>
+          ) : (
+            <div className="rounded-xl border border-border/60 bg-card/50 p-3"><div className="flex items-center gap-2 text-xs text-muted-foreground"><Landmark className="h-3.5 w-3.5" /> ГИАС-контракты</div><div className="mt-2 text-xl font-semibold">{profile.gias_contracts?.length ?? 0}</div></div>
+          )}
           <div className="rounded-xl border border-border/60 bg-card/50 p-3"><div className="flex items-center gap-2 text-xs text-muted-foreground"><FileCheck2 className="h-3.5 w-3.5" /> Сертификаты БелТПП</div><div className="mt-2 text-xl font-semibold">{profile.belltpp_own_certificates?.length ?? 0}</div></div>
         </div>
       </CardContent>

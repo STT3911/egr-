@@ -1,40 +1,31 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
-import {
-  ArrowUpRight,
-  Building2,
-  CalendarDays,
-  ChevronDown,
-  FileClock,
-  Handshake,
-  ReceiptText,
-  Search,
-} from "lucide-react";
-
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ReceiptText, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardTitle } from "@/components/ui/card";
-import {
-  Accordion,
-  AccordionContent,
-  AccordionItem,
-  AccordionTrigger,
-} from "@/components/ui/accordion";
+import { Card, CardTitle } from "@/components/ui/card";
 import type { CompanyGiasContract } from "@/lib/api";
+import { ContractDescription } from "./ContractDescription";
 
-type RoleFilter = "all" | "customer" | "provider";
+type Role = CompanyGiasContract["role"];
+type GiasRoleSummary = { count: number; amounts: Record<string, string>; without_amount: number };
+type Summary = Record<Role, GiasRoleSummary> & {
+  total: number;
+  customer_index_count?: number | null;
+  provider_index_count?: number | null;
+};
+type Page = { items: CompanyGiasContract[]; matched: number };
 
-const roleMeta = {
-  customer: {
-    label: "Заказчик",
-    className:
-      "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-  },
-  provider: {
-    label: "Поставщик",
-    className:
-      "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300",
-  },
-} as const;
+const roles = { customer: "Заказчик", provider: "Поставщик" } as const;
+export const pageSize = 10;
+const number = new Intl.NumberFormat("ru-BY");
+
+// Keep the decimal string from PostgreSQL intact even above Number.MAX_SAFE_INTEGER.
+function money(value: string | number | null | undefined, unit?: string | null) {
+  if (value == null) return "—";
+  const [whole, cents = ""] = String(value).split(".");
+  const amount = whole.replace(/\B(?=(\d{3})+(?!\d))/g, "\u00a0") + "," + cents.padEnd(2, "0");
+  return amount + (unit ? " " + unit : " (валюта не указана)");
+}
 
 const stateLabels: Record<string, string> = {
   ACTIVE: "Действует",
@@ -57,256 +48,281 @@ const currencyCodes: Record<string, string> = {
   RUB: "RUB",
 };
 
-const formatDate = (value?: string | null) => {
-  if (!value) return "Дата не указана";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("ru-BY", {
-    day: "2-digit",
-    month: "long",
-    year: "numeric",
-  }).format(date);
-};
+function RoleRow({ role, summary, select }: {
+  role: Role; summary: GiasRoleSummary; select: (role: Role) => void;
+}) {
+  if (!summary.count) return null;
+  const amounts = Object.entries(summary.amounts);
+  return <tr className="border-b border-border/50 last:border-0">
+    <th scope="row" className="py-2 pl-2 text-left font-medium sm:pl-3">
+      <button type="button" className="text-primary underline-offset-4 hover:underline" onClick={() => select(role)}>
+        {roles[role]}
+      </button>
+    </th>
+    <td className="px-1 text-right">{number.format(summary.count)}</td>
+    <td className="py-2 pl-1 pr-2 text-right font-medium [overflow-wrap:anywhere] sm:pr-3">
+      {amounts.length ? amounts.map(([unit, amount]) => <div key={unit}>{money(amount, unit)}</div>) : "—"}
+      {summary.without_amount > 0 && <div className="text-xs font-normal text-muted-foreground">
+        Без суммы или валюты: {summary.without_amount}
+      </div>}
+    </td>
+  </tr>;
+}
 
-const formatAmount = (
-  value?: number | string | null,
-  currencyCode?: string | null
-) => {
-  if (value === null || value === undefined || value === "") return "Сумма не указана";
-  const amount = Number(value);
-  if (!Number.isFinite(amount)) return String(value);
-  const currency = currencyCodes[currencyCode || ""];
-  if (currency) {
-    return new Intl.NumberFormat("ru-BY", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 2,
-    }).format(amount);
+function ContractList({ items, unp }: { items: CompanyGiasContract[]; unp: number }) {
+  return <ul className="divide-y divide-border/60 border-y border-border/60 text-sm">
+    {items.map(item => (
+      <li key={item.contract_id} className="grid gap-1 py-3 md:grid-cols-[7rem_minmax(0,1.3fr)_minmax(0,1fr)_auto] md:gap-4">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground md:block">
+          <time className="block text-sm tabular-nums text-foreground" dateTime={item.contract_date || undefined}>
+            {item.contract_date?.split("-").reverse().join(".") || "Без даты"}
+          </time>
+          {roles[item.role]}
+        </div>
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          <ContractDescription href={`/contracts/${item.contract_id}?fromUnp=${unp}`}
+            title={item.title || "Открыть договор"} />
+          <div className="mt-1 text-xs text-muted-foreground">
+            {item.registration_number || item.contract_number || "Без номера"}
+            {item.state && <> · {stateLabels[item.state] || item.state}</>}
+            {item.detail_status && item.detail_status !== "fetched" && " · Детали пока недоступны"}
+          </div>
+        </div>
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          {item.counterparty_name || (!item.counterparty_unp && "Контрагент не указан")}
+          {item.counterparty_unp && <div className="text-xs text-muted-foreground">УНП {item.counterparty_unp}</div>}
+        </div>
+        <div className="font-semibold tabular-nums md:text-right">{money(item.price, item.currency_code)}</div>
+      </li>
+    ))}
+  </ul>;
+}
+
+export function useContractList(loading: boolean) {
+  const location = useLocation();
+  const card = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(location.hash === "#gias-contracts");
+  const [role, setRole] = useState<Role>();
+  const [input, setInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [offset, setOffset] = useState(0);
+  const waiting = input.trim() !== query;
+
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setTimeout(() => {
+      setQuery(input.trim());
+      setOffset(0);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [input, waiting]);
+
+  useEffect(() => {
+    if (location.hash !== "#gias-contracts" || loading) return;
+    setExpanded(true);
+    // Sections above the contracts finish loading independently. Keep the
+    // deep link aligned during that initial layout, until the reader takes over.
+    const align = () => card.current?.scrollIntoView({ block: "start", behavior: "instant" });
+    const frame = window.requestAnimationFrame(align);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(align);
+    observer?.observe(document.body);
+    const inputs = ["wheel", "touchstart", "pointerdown", "keydown"];
+    function stop() {
+      window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.clearTimeout(timeout);
+      inputs.forEach(event => window.removeEventListener(event, stop, true));
+    }
+    const timeout = window.setTimeout(stop, 5000);
+    inputs.forEach(event => window.addEventListener(event, stop, { capture: true, passive: true }));
+    return stop;
+  }, [location.hash, location.key, loading]);
+
+  function chooseRole(next?: Role) {
+    setExpanded(true);
+    setRole(next);
+    setOffset(0);
   }
-  return `${new Intl.NumberFormat("ru-BY", {
-    maximumFractionDigits: 2,
-  }).format(amount)}${currencyCode ? ` ${currencyCode}` : ""}`;
-};
 
-export const GiasContractsSection = ({
-  contracts,
-  companyUnp,
-}: {
+  function move(next: number) {
+    setOffset(next);
+    list.current?.scrollIntoView({ block: "start" });
+  }
+
+  return { card, list, expanded, setExpanded, role, chooseRole, input, setInput, query, waiting, offset, move };
+}
+
+function ContractPagination({ offset, page, move }: { offset: number; page: Page; move: (offset: number) => void }) {
+  const current = Math.floor(offset / pageSize) + 1;
+  const pages = Math.ceil(page.matched / pageSize);
+  if (offset > 0 && !page.items.length) {
+    return <Button type="button" variant="outline" size="sm" onClick={() => move(0)}>На первую страницу</Button>;
+  }
+  if (pages <= 1) return null;
+  return <nav aria-label="Страницы договоров" className="flex flex-wrap items-center justify-between gap-3 text-sm tabular-nums">
+    <span aria-live="polite">{offset + 1}–{offset + page.items.length} из {number.format(page.matched)}</span>
+    <form key={current} className="flex flex-wrap items-center gap-2" onSubmit={event => {
+      event.preventDefault();
+      const target = Number(new FormData(event.currentTarget).get("page"));
+      if (Number.isInteger(target) && target >= 1 && target <= pages) move((target - 1) * pageSize);
+    }}>
+      <label className="flex items-center gap-2">
+        Страница
+        <input aria-label="Номер страницы" name="page" type="number" inputMode="numeric" min={1} max={pages}
+          required defaultValue={current} onFocus={event => event.currentTarget.select()}
+          className="h-9 w-20 rounded-lg border border-input bg-background px-2 text-sm focus-visible:outline-primary" />
+        из {number.format(pages)}
+      </label>
+      <Button type="submit" variant="outline" size="sm">Перейти</Button>
+    </form>
+    <div className="flex gap-1">
+      <Button type="button" variant="outline" size="sm" aria-label="Первая страница" disabled={!offset}
+        onClick={() => move(0)}><ChevronsLeft /></Button>
+      <Button type="button" variant="outline" size="sm" aria-label="Предыдущая страница" disabled={!offset}
+        onClick={() => move(offset - pageSize)}><ChevronLeft /></Button>
+      <Button type="button" variant="outline" size="sm" aria-label="Следующая страница" disabled={current >= pages}
+        onClick={() => move(offset + pageSize)}><ChevronRight /></Button>
+      <Button type="button" variant="outline" size="sm" aria-label="Последняя страница" disabled={current >= pages}
+        onClick={() => move((pages - 1) * pageSize)}><ChevronsRight /></Button>
+    </div>
+  </nav>;
+}
+
+export function ContractPanel({ controls, companyUnp, summary, page, retry, limited }: {
+  controls: ReturnType<typeof useContractList>;
+  companyUnp: number;
+  summary?: Summary;
+  page?: Page;
+  retry?: () => void;
+  limited?: boolean;
+}) {
+  const { card, list, expanded, setExpanded, role, chooseRole, input, setInput, waiting, offset, move } = controls;
+  const progress = summary ? (["customer", "provider"] as const).flatMap(side => {
+    const total = summary[`${side}_index_count`];
+    const loaded = summary[side].count;
+    if (total == null || loaded >= total) return [];
+    const label = side === "customer" ? "заказчика" : "поставщика";
+    return [`В роли ${label} загружено ${number.format(loaded)} из ${number.format(total)} договоров ГИАС.`];
+  }) : [];
+  return <Card id="gias-contracts" ref={card} className="scroll-mt-6 space-y-3 p-4 sm:px-7 sm:py-5">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <CardTitle className="flex flex-wrap items-center gap-2 text-lg sm:text-xl">
+        <ReceiptText aria-hidden className="h-5 w-5 text-primary" />
+        Сведения о договорах
+        <span className="rounded-md bg-primary/10 px-2 py-1 text-xs font-medium tracking-normal text-primary">ГИАС</span>
+      </CardTitle>
+      {!!summary?.total && <button type="button" className="flex items-center gap-1 py-1 text-sm font-medium text-primary hover:underline"
+        aria-expanded={expanded} aria-controls="gias-contract-list" onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Свернуть" : "Подробнее"}
+        <ChevronDown aria-hidden className={`h-4 w-4 ${expanded ? "rotate-180" : ""}`} />
+      </button>}
+    </div>
+    {!summary && <p role="status" className="text-sm text-muted-foreground">Загружаем договоры…</p>}
+    {summary && (summary.total ? (
+      <table className="w-full table-fixed text-xs tabular-nums sm:text-sm" aria-label="Загруженные договоры по ролям">
+        <thead className="bg-primary/10">
+          <tr>
+            <th scope="col" className="w-[33%] rounded-l-lg py-2 pl-2 text-left font-medium sm:pl-3">Роль</th>
+            <th scope="col" className="w-[21%] px-1 text-right font-medium">Кол-во</th>
+            <th scope="col" className="rounded-r-lg pr-2 text-right font-medium sm:pr-3">Сумма</th>
+          </tr>
+        </thead>
+        <tbody>
+          <RoleRow role="customer" summary={summary.customer} select={chooseRole} />
+          <RoleRow role="provider" summary={summary.provider} select={chooseRole} />
+        </tbody>
+      </table>
+    ) : !progress.length && <p className="text-sm text-muted-foreground">В базе пока нет договоров по этому УНП.</p>)}
+    {limited && <p className="text-xs text-muted-foreground">
+      В досье показаны 100 последних договоров. Суммы и поиск учитывают только эти договоры.
+    </p>}
+    {!!progress.length && <div className="text-xs leading-relaxed text-muted-foreground">
+      {progress.map(line => <p key={line}>{line}</p>)}
+      {!!summary?.total && <p>Суммы рассчитаны по загруженным договорам.</p>}
+    </div>}
+    {!!summary?.total && <div ref={list} id="gias-contract-list" hidden={!expanded} className="scroll-mt-6 space-y-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div role="group" aria-label="Роль компании" className="flex flex-wrap gap-1">
+          {([undefined, "customer", "provider"] as const).map(value => (
+            <Button key={value || "all"} type="button" size="sm" variant={role === value ? "solid" : "ghost"}
+              className="px-2.5" aria-pressed={role === value} onClick={() => chooseRole(value)}>
+              {value ? roles[value] : "Все"}
+            </Button>
+          ))}
+        </div>
+        <label className="relative block sm:w-80">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <input type="search" maxLength={200} value={input} onChange={event => setInput(event.target.value)}
+            aria-label="Поиск по договорам" placeholder="Номер, предмет, контрагент, УНП"
+            className="h-9 w-full rounded-xl border border-input bg-background/70 pl-9 pr-3 text-sm focus-visible:outline-primary" />
+        </label>
+      </div>
+      {waiting || (!page && !retry) ? <p role="status" className="text-sm">Загружаем договоры…</p>
+        : retry ? <p role="alert" className="text-sm">Не удалось загрузить список.{" "}
+          <button type="button" className="text-primary underline" onClick={retry}>Повторить</button>
+        </p> : page && <>
+          {page.items.length ? <ContractList items={page.items} unp={companyUnp} />
+            : <p role="status" className="text-sm text-muted-foreground">
+              {offset ? "Список обновился, эта страница больше недоступна." : "По заданным условиям договоров нет."}
+            </p>}
+          <ContractPagination offset={offset} page={page} move={move} />
+        </>}
+    </div>}
+  </Card>;
+}
+
+// The profile response contains up to 100 rows, UTC timestamps without an offset
+// and numeric currency codes. Keep its totals scoped to those rows.
+const minskDate = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Minsk" });
+function contractDay(value: CompanyGiasContract["contract_date"]) {
+  if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const utc = new Date(/Z$|[+-]\d\d:\d\d$/.test(value) ? value : value + "Z");
+  return Number.isNaN(utc.getTime()) ? null : minskDate.format(utc);
+}
+
+function profileContracts(contracts: CompanyGiasContract[]) {
+  const empty = (): GiasRoleSummary => ({ count: 0, amounts: {}, without_amount: 0 });
+  const summary: Summary = { customer: empty(), provider: empty(), total: contracts.length };
+  const totals = { customer: new Map<string, bigint>(), provider: new Map<string, bigint>() };
+  const items = contracts.map(contract => {
+    const code = contract.currency_code?.trim().toUpperCase() || "";
+    const unit = currencyCodes[code] || code;
+    const side = summary[contract.role];
+    side.count++;
+    const price = contract.price;
+    const match = price == null ? null : /^(-?)(\d+)(?:\.(\d{1,2}))?$/.exec(String(price));
+    if (match && unit) {
+      const byUnit = totals[contract.role];
+      const cents = BigInt(match[1] + match[2] + (match[3] || "").padEnd(2, "0"));
+      byUnit.set(unit, (byUnit.get(unit) ?? BigInt(0)) + cents);
+    } else {
+      side.without_amount++;
+    }
+    return { ...contract, currency_code: unit, contract_date: contractDay(contract.contract_date) };
+  });
+  for (const role of ["customer", "provider"] as const) {
+    for (const [unit, cents] of totals[role]) {
+      const digits = String(cents).replace("-", "").padStart(3, "0");
+      summary[role].amounts[unit] = (cents < 0 ? "-" : "") + digits.slice(0, -2) + "." + digits.slice(-2);
+    }
+  }
+  items.sort((a, b) => (b.contract_date || "").localeCompare(a.contract_date || ""));
+  return { items, summary };
+}
+
+export function GiasContractsSection({ contracts, companyUnp }: {
   contracts: CompanyGiasContract[];
   companyUnp: number;
-}) => {
-  const [role, setRole] = useState<RoleFilter>("all");
-  const [query, setQuery] = useState("");
-
-  const counts = useMemo(
-    () => ({
-      all: contracts.length,
-      customer: contracts.filter((contract) => contract.role === "customer").length,
-      provider: contracts.filter((contract) => contract.role === "provider").length,
-    }),
-    [contracts]
-  );
-
-  const visibleContracts = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase("ru");
-    return contracts.filter((contract) => {
-      if (role !== "all" && contract.role !== role) return false;
-      if (!needle) return true;
-      return [
-        contract.title,
-        contract.counterparty_name,
-        contract.counterparty_unp,
-        contract.registration_number,
-        contract.contract_number,
-      ].some((value) => String(value || "").toLocaleLowerCase("ru").includes(needle));
-    });
-  }, [contracts, query, role]);
-
-  return (
-    <Card
-      id="gias-contracts"
-      className="glass overflow-hidden border-cyan-500/25 shadow-card transition-all duration-300 hover:shadow-glow"
-    >
-      <Accordion type="single" collapsible>
-        <AccordionItem value="gias-contracts" className="border-0">
-          <AccordionTrigger className="group border-b-0 bg-gradient-to-r from-cyan-500/10 via-primary/5 to-transparent p-4 text-left hover:no-underline sm:p-6 [&>svg]:hidden">
-            <div className="flex w-full flex-col gap-3 pr-1 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-cyan-500/20 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-cyan-700 dark:text-cyan-300">
-                  <Handshake className="h-3.5 w-3.5" />
-                  Связи по УНП
-                </div>
-                <CardTitle className="flex items-center gap-2 text-lg sm:text-xl">
-                  <ReceiptText className="h-5 w-5 text-cyan-600 dark:text-cyan-400" />
-                  Договоры GIAS
-                </CardTitle>
-                <p className="mt-1 text-sm font-normal text-muted-foreground">
-                  Государственные закупки, где компания выступает заказчиком или поставщиком
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-3">
-                <div className="rounded-xl border border-border/60 bg-background/65 px-3 py-2 text-sm font-normal">
-                  <span className="text-muted-foreground">Найдено </span>
-                  <span className="font-semibold text-foreground">{contracts.length}</span>
-                </div>
-                <ChevronDown className="h-5 w-5 text-muted-foreground transition-transform duration-200 group-data-[state=open]:rotate-180" />
-              </div>
-            </div>
-          </AccordionTrigger>
-
-          <AccordionContent className="border-t border-border/60 pb-0">
-            <CardContent className="space-y-4 p-4 sm:p-6">
-            {contracts.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-border bg-background/45 px-5 py-10 text-center">
-                <FileClock className="mx-auto h-8 w-8 text-muted-foreground/70" />
-                <div className="mt-3 font-semibold text-foreground">Договоры пока не найдены</div>
-                <p className="mx-auto mt-1 max-w-lg text-sm leading-relaxed text-muted-foreground">
-                  Новые связи появятся здесь автоматически после обработки сторон договора.
-                </p>
-              </div>
-            ) : (
-              <>
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <div className="flex flex-wrap gap-2" role="group" aria-label="Роль компании в договоре">
-                {(
-                  [
-                    ["all", "Все"],
-                    ["customer", "Как заказчик"],
-                    ["provider", "Как поставщик"],
-                  ] as const
-                ).map(([value, label]) => (
-                  <Button
-                    key={value}
-                    type="button"
-                    size="sm"
-                    variant={role === value ? "default" : "outline"}
-                    onClick={() => setRole(value)}
-                    aria-pressed={role === value}
-                    className={role === value ? "" : "bg-background/55"}
-                  >
-                    {label}
-                    <span className="ml-1 rounded-full bg-current/10 px-1.5 text-[11px]">
-                      {counts[value]}
-                    </span>
-                  </Button>
-                ))}
-              </div>
-
-              <label className="relative block w-full lg:max-w-xs">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <span className="sr-only">Поиск по договорам</span>
-                <input
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Номер, предмет, контрагент"
-                  className="h-10 w-full rounded-xl border border-input bg-background/70 pl-9 pr-3 text-sm outline-none placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20"
-                />
-              </label>
-            </div>
-
-            {visibleContracts.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-                По заданным условиям договоров нет.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {visibleContracts.map((contract) => {
-                  const meta = roleMeta[contract.role];
-                  const state = contract.state
-                    ? stateLabels[contract.state] || contract.state
-                    : "Статус не указан";
-                  return (
-                    <article
-                      key={contract.contract_id}
-                      className="group rounded-2xl border border-border/65 bg-background/55 p-4 transition-all duration-300 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-card hover:shadow-soft"
-                    >
-                      <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${meta.className}`}
-                            >
-                              {meta.label}
-                            </span>
-                            <span className="rounded-full border border-border/70 bg-card/70 px-2.5 py-1 text-xs text-muted-foreground">
-                              {state}
-                            </span>
-                            {contract.detail_status !== "fetched" && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2.5 py-1 text-xs text-amber-700 dark:text-amber-300">
-                                <FileClock className="h-3 w-3" />
-                                Детали загружаются
-                              </span>
-                            )}
-                          </div>
-
-                          <h3 className="mt-3 line-clamp-2 text-base font-semibold leading-snug text-foreground">
-                            {contract.title || "Предмет договора не указан"}
-                          </h3>
-
-                          <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
-                            <div className="flex min-w-0 items-start gap-2">
-                              <Building2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-                              <div className="min-w-0">
-                                <div className="text-xs text-muted-foreground">Контрагент</div>
-                                <div className="truncate font-medium text-foreground">
-                                  {contract.counterparty_name ||
-                                    (contract.counterparty_unp
-                                      ? `УНП ${contract.counterparty_unp}`
-                                      : "Не указан")}
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-start gap-2">
-                              <CalendarDays className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-                              <div>
-                                <div className="text-xs text-muted-foreground">Дата договора</div>
-                                <div className="font-medium text-foreground">
-                                  {formatDate(contract.contract_date)}
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 flex-col gap-3 border-t border-border/50 pt-3 md:min-w-48 md:border-l md:border-t-0 md:pl-4 md:pt-0">
-                          <div>
-                            <div className="text-xs text-muted-foreground">Сумма</div>
-                            <div className="mt-0.5 text-lg font-bold tabular-nums text-foreground">
-                              {formatAmount(contract.price, contract.currency_code)}
-                            </div>
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            {contract.registration_number ||
-                              contract.contract_number ||
-                              "Номер не указан"}
-                          </div>
-                          <Button asChild size="sm" variant="outline" className="justify-between">
-                            <Link
-                              to={`/contracts/${contract.contract_id}?fromUnp=${companyUnp}`}
-                            >
-                              Открыть договор
-                              <ArrowUpRight className="h-4 w-4" />
-                            </Link>
-                          </Button>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-
-            {contracts.length >= 100 && (
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                В досье показаны 100 последних договоров. Полный реестр доступен через API GIAS.
-              </p>
-            )}
-              </>
-            )}
-            </CardContent>
-          </AccordionContent>
-        </AccordionItem>
-      </Accordion>
-    </Card>
-  );
-};
+}) {
+  const controls = useContractList(false);
+  const { role, query, offset } = controls;
+  const { items, summary } = useMemo(() => profileContracts(contracts), [contracts]);
+  const needle = query.toLocaleLowerCase("ru");
+  const matches = items.filter(item => (!role || item.role === role) && (!needle || [
+    item.title, item.counterparty_name, item.counterparty_unp, item.registration_number, item.contract_number,
+  ].some(value => String(value ?? "").toLocaleLowerCase("ru").includes(needle))));
+  const page = { matched: matches.length, items: matches.slice(offset, offset + pageSize) };
+  return <ContractPanel controls={controls} companyUnp={companyUnp} summary={summary}
+    page={page} limited={contracts.length >= 100} />;
+}

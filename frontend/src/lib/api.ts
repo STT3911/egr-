@@ -544,6 +544,38 @@ export const getGiasContract = async (contractId: string) => {
   );
 };
 
+export type GiasRoleSummary = {
+  count: number;
+  amounts: Record<string, string>;
+  without_amount: number;
+};
+
+export type CompanyContractsPage = {
+  unp: number;
+  customer: GiasRoleSummary;
+  provider: GiasRoleSummary;
+  customer_index_count: number | null;
+  provider_index_count?: number | null;
+  total: number;
+  matched: number;
+  items: CompanyGiasContract[];
+};
+
+export const getCompanyContracts = async (
+  unp: number,
+  params: { limit: number; offset: number; role?: CompanyGiasContract["role"]; q?: string },
+  signal: AbortSignal,
+) => {
+  const data = await request<CompanyContractsPage>(
+    `/api/v1/companies/${unp}/gias-contracts?${toQuery(params)}`, { signal },
+  );
+  if (data.unp !== unp || !data.customer || !data.provider || !Array.isArray(data.items)
+      || data.items.some(row => params.role && row.role !== params.role)) {
+    throw new Error("Не удалось подтвердить принадлежность договоров");
+  }
+  return data;
+};
+
 export const getCompanyBankruptcy = async (unp: string) => {
   return request<CompanyBankrotResponse>(
     `/api/v1/companies/${encodeURIComponent(unp)}/bankruptcy`
